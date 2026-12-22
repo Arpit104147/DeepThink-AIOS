@@ -45,6 +45,8 @@ class Memory:
     }
 
     def __init__(self, db_path="./forge_memory_db"):
+        # Resolve once so a later chdir cannot move the database out from under us
+        db_path = os.path.abspath(db_path)
         self.db_path = db_path
         self.chroma_client = None
         self.collection = None

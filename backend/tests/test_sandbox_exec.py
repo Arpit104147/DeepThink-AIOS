@@ -85,3 +85,25 @@ class TestStripAnsi:
         assert Sandbox._strip_ansi("plain") == "plain"
         assert Sandbox._strip_ansi("") == ""
         assert Sandbox._strip_ansi(None) is None
+
+
+class TestProcessLimit:
+    def test_limit_leaves_headroom_above_existing_tasks(self):
+        # RLIMIT_NPROC is per user, so the cap must sit above what is already running.
+        # `resource` is not whitelisted, so this runs in the fallback path.
+        if sys.platform != "linux":
+            return
+        original = Sandbox.__dict__["_user_task_count"]  # keep the staticmethod wrapper
+        Sandbox._user_task_count = staticmethod(lambda: 500)
+        sb = Sandbox(timeout=10)
+        try:
+            if not sb.isolation_available:
+                return
+            ok, out = sb.execute(
+                "import resource\nprint('LIMIT', resource.getrlimit(resource.RLIMIT_NPROC)[0])",
+                language="python")
+            assert ok, out
+            assert "LIMIT 628" in out
+        finally:
+            Sandbox._user_task_count = original
+            sb.clean_all_workspaces()
