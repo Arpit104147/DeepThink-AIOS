@@ -194,8 +194,11 @@ try:
     resource.setrlimit(resource.RLIMIT_AS, (3 * 1024 * 1024 * 1024, 3 * 1024 * 1024 * 1024))
     # Max 180 seconds of CPU time to allow deep convergence while catching infinite loops
     resource.setrlimit(resource.RLIMIT_CPU, (180, 180))
-    # Max 128 child processes / threads (allows OpenMP/BLAS multi-threading while preventing fork bombs)
-    resource.setrlimit(resource.RLIMIT_NPROC, (128, 128))
+    # Max 128 child processes / threads on top of what the user already runs
+    # (allows OpenMP/BLAS multi-threading while preventing fork bombs)
+    _nproc_hard = resource.getrlimit(resource.RLIMIT_NPROC)[1]
+    _nproc = __NPROC_LIMIT__ if _nproc_hard == resource.RLIM_INFINITY else min(__NPROC_LIMIT__, _nproc_hard)
+    resource.setrlimit(resource.RLIMIT_NPROC, (_nproc, _nproc))
     # Max 100 MB file writes (allows data output but prevents disk flooding)
     resource.setrlimit(resource.RLIMIT_FSIZE, (100 * 1024 * 1024, 100 * 1024 * 1024))
 except Exception:
@@ -556,6 +559,24 @@ class Sandbox:
         return cmd
 
     @staticmethod
+    def _user_task_count():
+        """Number of processes/threads the current user already has (0 if unknown)."""
+        total = 0
+        try:
+            uid = os.getuid()
+            for pid in os.listdir('/proc'):
+                if not pid.isdigit():
+                    continue
+                try:
+                    if os.stat(f'/proc/{pid}').st_uid == uid:
+                        total += len(os.listdir(f'/proc/{pid}/task'))
+                except OSError:
+                    continue  # process exited while we were counting
+        except (OSError, AttributeError):
+            pass
+        return total
+
+    @staticmethod
     def _apply_seccomp_preexec():
         """Return a preexec_fn that applies basic seccomp-like restrictions.
         Uses resource limits and signal masks as a lightweight alternative
@@ -574,10 +595,16 @@ class Sandbox:
             import resource
         except ImportError:
             return None  # Graceful degradation on non-POSIX platforms
+        # RLIMIT_NPROC counts every task the user owns, not just the sandbox's, so
+        # a flat 128 makes fork fail outright on a normal desktop session.
+        nproc_limit = Sandbox._user_task_count() + 128
+        _, nproc_hard = resource.getrlimit(resource.RLIMIT_NPROC)
+        if nproc_hard != resource.RLIM_INFINITY:
+            nproc_limit = min(nproc_limit, nproc_hard)
         def _apply():
             try:
                 # Allow reasonable thread/process spawning for OpenMP / scikit-learn / joblib
-                resource.setrlimit(resource.RLIMIT_NPROC, (128, 128))
+                resource.setrlimit(resource.RLIMIT_NPROC, (nproc_limit, nproc_limit))
                 # Limit open file descriptors (prevent FD exhaustion)
                 resource.setrlimit(resource.RLIMIT_NOFILE, (512, 512))
                 # No core dumps (prevent disk filling)
@@ -893,6 +920,15 @@ class Sandbox:
         return result
 
     # ── Utility Methods ──────────────────────────────────────────────────
+    _ANSI_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+
+    @staticmethod
+    def _strip_ansi(text):
+        """Remove ANSI escape sequences (colors, cursor moves) from sandbox output."""
+        if not text:
+            return text
+        return Sandbox._ANSI_RE.sub('', text)
+
     @staticmethod
     def _truncate_output(output, max_chars=MAX_OUTPUT_CHARS):
         """Truncate sandbox output to prevent context overflow, preserving head and tail."""
@@ -1339,7 +1375,8 @@ class Sandbox:
 
         # Write the restricted runner script to a temp file
         runner_file = tempfile.NamedTemporaryFile(mode='w', suffix='_runner.py', delete=False)
-        runner_file.write(RESTRICTED_RUNNER_TEMPLATE)
+        runner_file.write(RESTRICTED_RUNNER_TEMPLATE.replace(
+            '__NPROC_LIMIT__', str(self._user_task_count() + 128)))
         runner_file.close()
         runner_path = runner_file.name
 
@@ -1443,7 +1480,18 @@ class Sandbox:
             path = f.name
 
         try:
-            res = self._run_with_kill([sys.executable, path], timeout=self.timeout)
+            # SECURITY NOTE: this path has no Python-level import whitelist or
+            # builtins restriction — it exists so legitimate AI-generated code
+            # using an unlisted-but-benign module still runs. use_isolation=True
+            # is the only containment left: it wraps the process in a network
+            # namespace (unshare --net/--user) and applies RLIMIT_AS/CPU/NPROC
+            # via the preexec seccomp-lite hook. It does NOT sandbox the
+            # filesystem or block subprocess/exec — those remain open gaps
+            # (see ROADMAP.md §3 P0.1 for the options to close them).
+            # test_sandbox_fallback_isolation.py pins the network containment.
+            res = self._run_with_kill(
+                [sys.executable, path], timeout=self.timeout, use_isolation=self.isolation_available
+            )
             if res.returncode == 0:
                 output = self._strip_ansi(res.stdout)
                 if res.stderr:
@@ -1455,7 +1503,9 @@ class Sandbox:
 
                 # ── Auto-pip: Install missing modules and retry once ──────
                 if 'ModuleNotFoundError' in error_str and self._auto_install_missing_module(error_str):
-                    res2 = self._run_with_kill([sys.executable, path], timeout=self.timeout)
+                    res2 = self._run_with_kill(
+                        [sys.executable, path], timeout=self.timeout, use_isolation=self.isolation_available
+                    )
                     if res2.returncode == 0:
                         output2 = self._strip_ansi(res2.stdout)
                         if res2.stderr:

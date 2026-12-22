@@ -38,7 +38,8 @@ BENCHMARK_STATE = {
     "comparison_baselines": COMPARISON_BASELINES
 }
 
-STATE_LOCK = threading.Lock()
+# Reentrant: add_log() takes this lock and is called from blocks that already hold it.
+STATE_LOCK = threading.RLock()
 
 def _generate_benchmark_chart_image():
     """Generates and saves a visual benchmark plot image to outputs/benchmark_summary.png."""
@@ -481,11 +482,11 @@ def stop_benchmark(orchestrator: Any = None):
     with STATE_LOCK:
         BENCHMARK_STATE["active"] = False
         BENCHMARK_STATE["cancel_requested"] = True
-        add_log("⏹️ Benchmark evaluation cancelled by user.")
         for w in BENCHMARK_STATE["workers"]:
             w["status"] = "Idle"
             w["progress"] = 0
             w["task"] = "N/A"
+    add_log("⏹️ Benchmark evaluation cancelled by user.")
     if orchestrator and hasattr(orchestrator, "cancel_event") and orchestrator.cancel_event:
         orchestrator.cancel_event.set()
     return {"status": "stopped", "message": "Benchmark execution cancelled."}

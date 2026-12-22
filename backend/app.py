@@ -786,7 +786,7 @@ def clear_all_memory():
         # Remove the entire persistent DB directory (ChromaDB + SQLite)
         if os.path.exists(db_path):
             shutil.rmtree(db_path, ignore_errors=True)
-        orchestrator.memory = Memory()
+        orchestrator.memory = Memory(db_path=db_path)
         return {"status": "cleared"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
